@@ -6,6 +6,7 @@ enum AppCommand {
     case selectTab(MediaTab)
     case previewSelection
     case trashSelection
+    case revealOriginal
     case revealOptimized
     case copyOptimized
     case trashOptimized
@@ -98,6 +99,11 @@ struct OptaApp: App {
                     appDelegate.appState.send(.trashSelection)
                 }
                 .keyboardShortcut(.delete, modifiers: .command)
+
+                Button("Reveal in Finder") {
+                    appDelegate.appState.send(.revealOriginal)
+                }
+                .keyboardShortcut("f", modifiers: .command)
 
                 Button("Reveal Optimized in Finder") {
                     appDelegate.appState.send(.revealOptimized)

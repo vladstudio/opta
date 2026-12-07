@@ -116,9 +116,10 @@ struct ContentView: View {
                             }
                             .disabled(engine.isProcessing)
                             Button("Reveal in Finder") {
-                                NSWorkspace.shared.activateFileViewerSelecting([file.url])
+                                model.revealOriginal(targets)
                             }
-                            .disabled(!FileManager.default.fileExists(atPath: file.url.path))
+                            .keyboardShortcut("f", modifiers: .command)
+                            .disabled(!model.hasExistingOriginal(targets))
                             Button("Move to Trash") {
                                 if model.selection.contains(file.id) {
                                     model.trashSelected()
@@ -306,11 +307,12 @@ struct ContentView: View {
                 let index = steps.firstIndex(of: model.settings.videoAudioBitrate) ?? 2
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Audio Bitrate: \(steps[index]) kbps")
+                    Toggle("Audio: \(steps[index]) kbps", isOn: $model.settings.videoIncludeAudio)
                     Slider(value: Binding(
                         get: { Double(index) },
                         set: { model.settings.videoAudioBitrate = steps[Int($0)] }
                     ), in: 0...Double(max(0, steps.count - 1)), step: 1)
+                    .disabled(!model.settings.videoIncludeAudio)
                 }
             }
 

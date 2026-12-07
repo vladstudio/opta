@@ -15,6 +15,7 @@ struct Settings: Codable {
     var videoStripMetadata = true
     var videoDimension: DimensionPreset = .original
     var videoCRF = 30.0
+    var videoIncludeAudio = true
     var videoAudioBitrate = VideoOutputFormat.mp4H264.audioBitrateDefault
     var audioFormat: AudioOutputFormat = .mp3
     var audioSuffix = ""
@@ -26,7 +27,7 @@ struct Settings: Codable {
     var recordingFolder: String?
 
     // Bump the suffix on any schema-breaking change; prior values reset to defaults.
-    private static let storageKey = "WorkspaceSettings.v5"
+    private static let storageKey = "WorkspaceSettings.v6"
 
     static func load() -> Settings {
         guard
@@ -92,6 +93,8 @@ final class WorkspaceModel: ObservableObject {
         case .trashSelection:
             guard !isProcessing, !selection.isEmpty else { return }
             trashSelected()
+        case .revealOriginal:
+            revealOriginal(commandTargets)
         case .revealOptimized:
             revealOptimized(commandTargets)
         case .copyOptimized:
@@ -117,6 +120,21 @@ final class WorkspaceModel: ObservableObject {
 
     private var commandTargets: [FileItem] {
         selection.isEmpty ? currentFiles : selectedFiles
+    }
+
+    private func existingOriginals(_ files: [FileItem]) -> [URL] {
+        files.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    func hasExistingOriginal(_ files: [FileItem]) -> Bool {
+        !existingOriginals(files).isEmpty
+    }
+
+    func revealOriginal(_ files: [FileItem]) {
+        let urls = existingOriginals(files)
+        if !urls.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
+        }
     }
 
     private func existingOutputs(_ files: [FileItem]) -> [URL] {
@@ -330,7 +348,7 @@ final class WorkspaceModel: ObservableObject {
                     stripMetadata: settings.videoStripMetadata,
                     dimension: settings.videoDimension,
                     crf: Int(settings.videoCRF),
-                    audioBitrate: settings.videoAudioBitrate
+                    audioBitrate: settings.videoIncludeAudio ? settings.videoAudioBitrate : nil
                 )),
                 files
             )
