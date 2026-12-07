@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ImageIO
+import MacAppKit
 import UserNotifications
 
 enum OptaError: LocalizedError {
@@ -48,7 +49,7 @@ struct VideoJob {
     let stripMetadata: Bool
     let dimension: DimensionPreset
     let crf: Int
-    let audioBitrate: Int
+    let audioBitrate: Int?  // nil = drop audio
 
     var requiredTools: [String] { ["ffmpeg"] }
 }
@@ -149,132 +150,21 @@ final class ToolResolver {
     }
 }
 
-final class ProcessRunner: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-    private var currentProcesses: [Process] = []
-
-    func prepareBatch() {
-        lock.lock()
-        cancelled = false
-        lock.unlock()
-    }
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        let processes = currentProcesses
-        lock.unlock()
-        for process in processes {
-            process.terminate()
-            // Safety net: a child that refuses to die on SIGTERM would leave
-            // the UI stuck in "processing" forever. Escalate after 5s.
-            // isRunning is false once reaped, so a reused pid is never hit.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak process] in
-                guard let process, process.isRunning else { return }
-                kill(process.processIdentifier, SIGKILL)
-            }
-        }
-    }
-
-    func isCancelled() -> Bool {
-        lock.lock()
-        let value = cancelled
-        lock.unlock()
-        return value
-    }
-
+private struct ProcessRunner: Sendable {
     func run(executable: String, arguments: [String]) async throws {
-        if isCancelled() {
-            throw CancellationError()
+        let out = try await AsyncProcess.run(
+            executable: URL(fileURLWithPath: executable),
+            arguments: arguments,
+            captureStdout: false,
+            killGracePeriod: .seconds(5)
+        )
+        guard out.status == 0 else {
+            let tail = out.stderr.count > 64_000 ? out.stderr.suffix(64_000) : out.stderr
+            let errString = String(data: tail, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let message = errString.isEmpty ? "exit \(out.status)" : String(errString.suffix(500))
+            throw OptaError.toolFailed(executable, message)
         }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        let errPipe = Pipe()
-        process.standardError = errPipe
-        process.standardOutput = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-
-        return try await withCheckedThrowingContinuation { continuation in
-            // The stderr pipe must be drained while the child runs. Tools that
-            // log continuously (ffmpeg prints stats lines every few frames)
-            // fill the 64 KB pipe buffer and block in write() — from then on
-            // they cannot even exit on SIGTERM, because the exit path logs to
-            // stderr too, so Cancel appeared dead on long conversions. EOF
-            // arrives when the child exits, so the drain thread also owns
-            // completion: read to EOF, reap the child, resume exactly once.
-            let once = Once()
-            Thread.detachNewThread { [weak self] in
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                if process.isRunning { process.waitUntilExit() }
-                once.run {
-                    guard let self else {
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    self.lock.lock()
-                    let wasCancelled = self.cancelled
-                    self.currentProcesses.removeAll { $0 === process }
-                    self.lock.unlock()
-                    guard !wasCancelled, process.terminationStatus == 0 else {
-                        if wasCancelled {
-                            continuation.resume(throwing: CancellationError())
-                            return
-                        }
-                        let tail = errData.count > 64_000 ? errData.suffix(64_000) : errData
-                        let errString = String(data: tail, encoding: .utf8)?
-                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        let message = errString.isEmpty ? "exit \(process.terminationStatus)" : String(errString.suffix(500))
-                        continuation.resume(throwing: OptaError.toolFailed(executable, message))
-                        return
-                    }
-
-                    continuation.resume()
-                }
-            }
-
-            do {
-                try process.run()
-            } catch {
-                once.run {
-                    self.lock.lock()
-                    self.currentProcesses.removeAll { $0 === process }
-                    self.lock.unlock()
-                    continuation.resume(throwing: error)
-                }
-                errPipe.fileHandleForWriting.closeFile() // unblock the drain thread
-                return
-            }
-
-            // Register only after a successful launch: terminate() on a
-            // never-launched Process raises an ObjC exception. If cancel
-            // already fired in that window, terminate the orphan ourselves.
-            lock.lock()
-            let alreadyCancelled = self.cancelled
-            if !alreadyCancelled {
-                currentProcesses.append(process)
-            }
-            lock.unlock()
-            if alreadyCancelled {
-                process.terminate()
-            }
-        }
-    }
-}
-
-/// Runs its body exactly once, on whichever thread arrives second.
-private final class Once: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-
-    func run(_ body: () -> Void) {
-        lock.lock()
-        let first = !done
-        done = true
-        lock.unlock()
-        if first { body() }
     }
 }
 
@@ -284,19 +174,18 @@ final class ProcessingEngine: ObservableObject {
 
     private let tools = ToolResolver()
     private let runner = ProcessRunner()
+    private var activeTask: Task<Void, Never>?
 
     func missingTools(for job: ProcessingJob) -> [String] {
         tools.missingTools(for: job)
     }
 
     func cancel() {
-        Task {
-            runner.cancel()
-        }
+        activeTask?.cancel()
     }
 
     func start(job: ProcessingJob, files: [FileItem]) {
-        guard !files.isEmpty else {
+        guard !isProcessing, !files.isEmpty else {
             return
         }
 
@@ -305,7 +194,7 @@ final class ProcessingEngine: ObservableObject {
             file.status = .waiting
         }
 
-        Task { [weak self] in
+        activeTask = Task { [weak self] in
             await self?.runBatch(job: job, files: files)
         }
     }
@@ -323,7 +212,6 @@ final class ProcessingEngine: ObservableObject {
     }
 
     private func runBatch(job: ProcessingJob, files: [FileItem]) async {
-        runner.prepareBatch()
         let startTime = Date()
         let maxParallel = max(1, ProcessInfo.processInfo.activeProcessorCount - 1)
 
@@ -335,15 +223,16 @@ final class ProcessingEngine: ObservableObject {
                 group.addTask { [weak self] in await self?.processFile(job: job, file: file) }
             }
             for await _ in group {
-                guard index < files.count, !runner.isCancelled() else { break }
+                guard index < files.count, !Task.isCancelled else { break }
                 let file = files[index]
                 index += 1
                 group.addTask { [weak self] in await self?.processFile(job: job, file: file) }
             }
         }
 
-        let wasCancelled = runner.isCancelled()
+        let wasCancelled = Task.isCancelled
         isProcessing = false
+        activeTask = nil
 
         if wasCancelled {
             for file in files {
@@ -677,6 +566,11 @@ final class ProcessingEngine: ObservableObject {
         return arguments
     }
 
+    private func audioCodecArguments(_ codec: String, bitrate: Int?) -> [String] {
+        guard let bitrate else { return ["-an"] }
+        return ["-c:a", codec, "-b:a", "\(bitrate)k"]
+    }
+
     private func videoFilters(for dimension: DimensionPreset) -> [String] {
         guard dimension != .original else {
             return []
@@ -684,12 +578,12 @@ final class ProcessingEngine: ObservableObject {
         return ["scale=w='trunc(iw*min(1,\(dimension.rawValue)/min(iw,ih))/2)*2':h=-2:flags=lanczos+accurate_rnd+full_chroma_int"]
     }
 
-    private func h264Arguments(input: String, filters: [String], stripMetadata: Bool, crf: Int, audioBitrate: Int, output: String) -> [String] {
+    private func h264Arguments(input: String, filters: [String], stripMetadata: Bool, crf: Int, audioBitrate: Int?, output: String) -> [String] {
         var arguments = ["-nostdin", "-i", input, "-c:v", "libx264", "-preset", "veryslow", "-tune", "film", "-crf", "\(crf)", "-refs", "4"]
         if !filters.isEmpty {
             arguments += ["-vf", filters.joined(separator: ",")]
         }
-        arguments += ["-c:a", "aac", "-b:a", "\(audioBitrate)k"]
+        arguments += audioCodecArguments("aac", bitrate: audioBitrate)
         if stripMetadata {
             arguments += ["-map_metadata", "-1"]
         }
@@ -697,12 +591,12 @@ final class ProcessingEngine: ObservableObject {
         return arguments
     }
 
-    private func h265Arguments(input: String, filters: [String], stripMetadata: Bool, crf: Int, audioBitrate: Int, output: String) -> [String] {
+    private func h265Arguments(input: String, filters: [String], stripMetadata: Bool, crf: Int, audioBitrate: Int?, output: String) -> [String] {
         var arguments = ["-nostdin", "-i", input, "-c:v", "libx265", "-preset", "veryslow", "-crf", "\(crf)"]
         if !filters.isEmpty {
             arguments += ["-vf", filters.joined(separator: ",")]
         }
-        arguments += ["-c:a", "aac", "-b:a", "\(audioBitrate)k"]
+        arguments += audioCodecArguments("aac", bitrate: audioBitrate)
         if stripMetadata {
             arguments += ["-map_metadata", "-1"]
         }
@@ -719,12 +613,13 @@ final class ProcessingEngine: ObservableObject {
         return arguments
     }
 
-    private func vp9Pass2Arguments(input: String, filters: [String], stripMetadata: Bool, crf: Int, audioBitrate: Int, passLog: String, output: String) -> [String] {
+    private func vp9Pass2Arguments(input: String, filters: [String], stripMetadata: Bool, crf: Int, audioBitrate: Int?, passLog: String, output: String) -> [String] {
         var arguments = ["-nostdin", "-i", input, "-c:v", "libvpx-vp9", "-crf", "\(crf)", "-b:v", "0", "-cpu-used", "0", "-row-mt", "1"]
         if !filters.isEmpty {
             arguments += ["-vf", filters.joined(separator: ",")]
         }
-        arguments += ["-pass", "2", "-passlogfile", passLog, "-c:a", "libopus", "-b:a", "\(audioBitrate)k"]
+        arguments += ["-pass", "2", "-passlogfile", passLog]
+        arguments += audioCodecArguments("libopus", bitrate: audioBitrate)
         if stripMetadata {
             arguments += ["-map_metadata", "-1"]
         }
