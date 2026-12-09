@@ -70,7 +70,7 @@ struct OptaApp: App {
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("About Opta") {
-                    NSWorkspace.shared.open(URL(string: "https://apps.vlad.studio/opta")!)
+                    NSWorkspace.shared.open(URL(string: "https://vlad.studio/opta")!)
                 }
             }
             CommandMenu("Tabs") {
